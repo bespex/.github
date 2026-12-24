@@ -1,0 +1,385 @@
+name: Release a Tauri app
+
+# Builds, signs and publishes a be spex Tauri app. Called from the app's own release.yml, see README.md.
+#
+# A tag publishes; started by hand it does everything except publishing (the packages are artifacts
+# of the run). The jobs that run code of the app and of its dependencies cannot write and know no
+# secret. Only `publish` has the signing key and may write; it runs nothing of the app.
+on:
+  workflow_call:
+    inputs:
+      directory:
+        description: Folder of the app (holds src-tauri)
+        type: string
+        default: "."
+      npm:
+        description: Folder with package-lock.json, if it is not the folder of the app
+        type: string
+        default: ""
+      node:
+        description: The interface is built with npm
+        type: boolean
+        default: true
+      workspaces:
+        type: boolean
+        default: false
+      cargo:
+        description: Folder of the Cargo workspace (holds Cargo.lock)
+        type: string
+        default: "."
+      clippy:
+        type: boolean
+        default: true
+      tag-prefix:
+        description: What stands before the version in the tag
+        type: string
+        default: v
+      windows:
+        description: Build an installer for Windows, too
+        type: boolean
+        default: false
+      updater:
+        description: Sign the AppImage and the installer and write the file their updater reads
+        type: boolean
+        default: true
+      manifest:
+        description: >-
+          Name of the updater's file. latest.json belongs to the release itself; any other name also
+          goes into the fixed release "updater" (for repositories with several apps)
+        type: string
+        default: latest.json
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      APT_DISPATCH_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # The Tauri CLI where the app brings none (Maillet), and for signing
+  TAURI_CLI: "@tauri-apps/cli@2.13.1"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.app.outputs.version }}
+      name: ${{ steps.app.outputs.name }}
+      package: ${{ steps.app.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name and version of the app
+        id: app
+        working-directory: ${{ inputs.directory }}
+        env:
+          PREFIX: ${{ inputs.tag-prefix }}
+        run: |
+          conf=src-tauri/tauri.conf.json
+          version=$(jq -r .version "$conf")
+          name=$(jq -r .productName "$conf")
+          package=$(jq -r '.mainBinaryName // (.productName | ascii_downcase)' "$conf")
+          cargo=$(cargo metadata --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml \
+            | jq -r --arg m "$PWD/src-tauri/Cargo.toml" '.packages[] | select(.manifest_path == $m) | .version')
+          npm=$version
+          [ -f package.json ] && npm=$(jq -r --arg v "$version" '.version // $v' package.json)
+          for v in "$cargo" "$npm"; do
+            if [ "$v" != "$version" ]; then
+              echo "::error::The versions differ: tauri.conf.json $version, Cargo.toml $cargo, package.json $npm"
+              exit 1
+            fi
+          done
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$PREFIX$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+          printf 'version=%s\nname=%s\npackage=%s\n' "$version" "$name" "$package" | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    needs: version
+    uses: ./.github/workflows/tauri-check.yml
+    with:
+      directory: ${{ inputs.npm || inputs.directory }}
+      node: ${{ inputs.node }}
+      workspaces: ${{ inputs.workspaces }}
+      cargo: ${{ inputs.cargo }}
+      clippy: ${{ inputs.clippy }}
+
+  # Ubuntu 24.04 (glibc 2.39): current Ubuntu, Mint, Debian and their relatives
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: ${{ needs.version.outputs.name }}
+      PACKAGE: ${{ needs.version.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config file \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev libdbus-1-dev
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ inputs.cargo }}
+          key: ${{ needs.version.outputs.package }}
+      - run: npm ci
+        if: inputs.node
+        working-directory: ${{ inputs.npm || inputs.directory }}
+      - name: Build .deb and AppImage
+        working-directory: ${{ inputs.directory }}
+        env:
+          NODE: ${{ inputs.node }}
+          # linuxdeploy's strip cannot read the .relr.dyn sections of Ubuntu 24.04 libraries
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          # Signed later, in the job that has the key
+          echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/unsigned.json"
+          if [ "$NODE" = true ]; then tauri=(npm run tauri --); else tauri=(npx --yes "$TAURI_CLI"); fi
+          "${tauri[@]}" build --bundles deb,appimage --config "$RUNNER_TEMP/unsigned.json"
+      - name: Collect the packages
+        working-directory: ${{ inputs.directory }}
+        env:
+          HOOK: ${{ github.workspace }}/.github/package.sh
+        run: |
+          out="$GITHUB_WORKSPACE/dist-release"
+          mkdir -p "$out"
+          bundle=$(cargo metadata --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | jq -r .target_directory)/release/bundle
+          # One file each: a cache may hold packages of an earlier version
+          built=$(ls "$bundle"/deb/*_"$VERSION"_amd64.deb)
+          deb="$out/${PACKAGE}_${VERSION}_amd64.deb"
+          # Tauri names the package after productName ("file-deck"), the apps go by their command
+          # ("filedeck"). What else an app changes in its package is in its .github/package.sh,
+          # which gets the unpacked folder.
+          if [ "$(dpkg-deb -f "$built" Package)" != "$PACKAGE" ] || [ -f "$HOOK" ]; then
+            work=$(mktemp -d)
+            dpkg-deb -R "$built" "$work"
+            sed -i "s/^Package: .*/Package: $PACKAGE/" "$work/DEBIAN/control"
+            [ -f "$HOOK" ] && bash -euo pipefail "$HOOK" "$work"
+            dpkg-deb --root-owner-group -b "$work" "$deb"
+          else
+            cp "$built" "$deb"
+          fi
+          dpkg-deb -f "$deb" Package Version Depends
+          cp "$bundle"/appimage/*_"$VERSION"_amd64.AppImage "$out/${NAME}_${VERSION}_amd64.AppImage"
+          ls -l "$out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-linux-${{ needs.version.outputs.package }}
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    needs: version
+    if: inputs.windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: ${{ needs.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ inputs.cargo }}
+      - run: npm ci
+        working-directory: ${{ inputs.npm || inputs.directory }}
+      # The installer first: it is worth having as an artifact even while a test is still red on
+      # Windows (it then stays out of the release, see `publish`)
+      - name: Build the installer (NSIS, per user, no Windows signature)
+        working-directory: ${{ inputs.directory }}
+        run: |
+          echo '{"bundle":{"createUpdaterArtifacts":false}}' > unsigned.json
+          npm run tauri -- build --bundles nsis --config unsigned.json
+          mkdir -p "$GITHUB_WORKSPACE/dist-release"
+          bundle=$(cargo metadata --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | jq -r .target_directory)/release/bundle
+          cp "$bundle"/nsis/*_"$VERSION"_x64-setup.exe "$GITHUB_WORKSPACE/dist-release/${NAME}_${VERSION}_x64-setup.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows-${{ needs.version.outputs.package }}
+          path: dist-release/*.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Test
+        if: ${{ !cancelled() }}
+        working-directory: ${{ inputs.cargo }}
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Test the interface
+        if: ${{ !cancelled() }}
+        working-directory: ${{ inputs.npm || inputs.directory }}
+        run: npm run test --if-present
+
+  publish:
+    needs: [version, check, linux, windows]
+    # Linux alone is enough for a release; the installer joins when its job (build and tests) is green
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: ${{ needs.version.outputs.name }}
+      PACKAGE: ${{ needs.version.outputs.package }}
+      DIRECTORY: ${{ inputs.directory }}
+      TAG: ${{ inputs.tag-prefix }}${{ needs.version.outputs.version }}
+      MANIFEST: ${{ inputs.manifest }}
+    steps:
+      # For the texts and the public key only: nothing of the app is run here
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-linux-${{ needs.version.outputs.package }}
+          path: dist-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.windows.result == 'success'
+        with:
+          name: unsigned-windows-${{ needs.version.outputs.package }}
+          path: dist-release
+
+      - name: Get the signing tools
+        if: inputs.updater
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          npm install --prefix "$RUNNER_TEMP/cli" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+
+      - name: Sign for the updater
+        if: inputs.updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::The secret TAURI_SIGNING_PRIVATE_KEY is missing"
+            exit 1
+          fi
+          for file in dist-release/*.AppImage dist-release/*.exe; do
+            [ -e "$file" ] || continue
+            "$RUNNER_TEMP/cli/node_modules/.bin/tauri" signer sign "$file" > /dev/null
+          done
+
+      # What installed apps will do: a signature they would refuse must not be published
+      - name: Check the signatures against the key in the app
+        if: inputs.updater
+        run: |
+          jq -r .plugins.updater.pubkey "$DIRECTORY/src-tauri/tauri.conf.json" | base64 -d > "$RUNNER_TEMP/app.pub"
+          platforms='{}'
+          for file in dist-release/*.AppImage dist-release/*.exe; do
+            [ -e "$file" ] || continue
+            base64 -d "$file.sig" > "$RUNNER_TEMP/file.minisig"
+            minisign -Vm "$file" -p "$RUNNER_TEMP/app.pub" -x "$RUNNER_TEMP/file.minisig"
+            case "$file" in *.exe) platform=windows-x86_64 ;; *) platform=linux-x86_64 ;; esac
+            platforms=$(jq --arg p "$platform" --arg s "$(cat "$file.sig")" \
+              --arg u "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$(basename "$file")" \
+              '.[$p] = {signature: $s, url: $u}' <<< "$platforms")
+          done
+          jq -n --arg v "$VERSION" --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson p "$platforms" \
+            '{version: $v, pub_date: $d, platforms: $p}' | tee "dist-release/$MANIFEST"
+
+      - name: Checksums
+        working-directory: dist-release
+        run: |
+          find . -maxdepth 1 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.exe' \) -printf '%P\n' \
+            | sort | xargs -d '\n' sha256sum | tee SHA256SUMS
+
+      # Says which run of which commit built a file: gh attestation verify <file> --owner bespex
+      - name: Attest the origin
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist-release/SHA256SUMS
+
+      # release-notes/<version>.md (if there is one), then how to install: .github/install.md, and
+      # .github/install-windows.md if there is an installer
+      - name: Text of the release
+        run: |
+          {
+            for text in "$DIRECTORY/release-notes/$VERSION.md" "release-notes/$VERSION.md"; do
+              if [ -f "$text" ]; then cat "$text"; echo; break; fi
+            done
+            if [ -f .github/install.md ]; then cat .github/install.md; echo; fi
+            if ls dist-release/*.exe > /dev/null 2>&1 && [ -f .github/install-windows.md ]; then
+              cat .github/install-windows.md
+              echo
+            fi
+            echo "## Verify the downloads"
+            echo
+            echo 'Checksums: `sha256sum -c SHA256SUMS --ignore-missing`. Origin (built by GitHub from this repository):'
+            echo '`gh attestation verify <file> --owner bespex`.'
+          } | sed "s/{package}/$PACKAGE/g; s/{name}/$NAME/g" > "$RUNNER_TEMP/release.md"
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/release.md"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.version.outputs.package }}
+          path: dist-release/*
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          name: ${{ inputs.tag-prefix != 'v' && format('{0} {1}', needs.version.outputs.name, needs.version.outputs.version) || github.ref_name }}
+          files: dist-release/*
+          fail_on_unmatched_files: true
+          # The commits since the last release would mix the apps of a repository with several
+          generate_release_notes: ${{ inputs.tag-prefix == 'v' }}
+          body_path: ${{ runner.temp }}/release.md
+
+      # Installed AppImages of such an app read a fixed address: releases/download/updater/<app>.json
+      - name: Point the updater to this release
+        if: github.ref_type == 'tag' && inputs.updater && inputs.manifest != 'latest.json'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view updater -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create updater -R "$GITHUB_REPOSITORY" --prerelease --latest=false \
+              --title "Updater manifests" \
+              --notes "Not a release: holds <app>.json, the file each AppImage reads to find its newest version."
+          fi
+          gh release upload updater "dist-release/$MANIFEST" -R "$GITHUB_REPOSITORY" --clobber
+
+      # bespex/apt also looks on a schedule, but GitHub runs that only every few hours
+      - name: Update the APT repository
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.APT_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::No APT_DISPATCH_TOKEN: the schedule of bespex/apt picks the release up later."
+            exit 0
+          fi
+          gh workflow run publish.yml -R bespex/apt
