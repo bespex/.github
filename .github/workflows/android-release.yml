@@ -72,6 +72,8 @@ on:
         required: true
       KEY_PASSWORD:
         required: true
+      FDROID_DISPATCH_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -321,3 +323,15 @@ jobs:
             --title "$TITLE Android $VERSION" \
             --notes-file "$NOTES" \
             --latest=false
+
+      # bespex/fdroid also looks on a schedule, but GitHub runs that only every few hours
+      - name: Update the F-Droid repository
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.FDROID_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::No FDROID_DISPATCH_TOKEN: the schedule of bespex/fdroid picks the release up later."
+            exit 0
+          fi
+          gh workflow run publish.yml -R bespex/fdroid
