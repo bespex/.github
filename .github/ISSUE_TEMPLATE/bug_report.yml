@@ -1,0 +1,49 @@
+name: Bug report / Fehler melden
+description: Report a problem on Desktop or Android (English or Deutsch)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem! You can write in **English or German**.
+        Please paste the diagnostic block from **Settings → About & Diagnostics → Copy diagnostics** below – it contains no passwords, tokens, mails, events or tasks.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / Plattform
+      options:
+        - Linux Desktop (APT / .deb)
+        - Linux Desktop (AppImage)
+        - Android (APK / F-Droid)
+        - Both Desktop and Android
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened? / Was ist passiert?
+      description: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / Schritte zum Nachstellen
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Error appears: ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics / Diagnose-Block
+      description: From Settings → About & Diagnostics → Copy diagnostics (check before posting that nothing private is included).
+      render: text
+    validations:
+      required: false
