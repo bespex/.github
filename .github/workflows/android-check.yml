@@ -1,0 +1,156 @@
+name: Check an Android app
+
+# The check every be spex Android app runs on each push: optional kit sync check, optional shared
+# files check, optional native Rust core (fmt, Clippy, tests), Gradle tests, lintDebug and debug APK.
+# Called from the app's own android.yml:
+#
+#   jobs:
+#     android:
+#       uses: bespex/.github/.github/workflows/android-check.yml@v1
+#       with:
+#         name: daylet
+#         ffi: android/ffi
+#         kit-package: run.bespex.daylet.kit
+#
+# Nothing here can write or knows a secret.
+on:
+  workflow_call:
+    inputs:
+      directory:
+        description: Folder of the Android Gradle project
+        type: string
+        default: android
+      name:
+        description: Short lowercase app name for the debug APK artifact (e.g. daylet)
+        type: string
+        required: true
+      ffi:
+        description: Folder of the Rust FFI crate (e.g. android/ffi); empty for JVM-only apps
+        type: string
+        default: ""
+      ndk:
+        description: Android NDK version to install when ffi is set
+        type: string
+        default: "28.2.13676358"
+      platform:
+        description: Android SDK platform version
+        type: string
+        default: "36"
+      build-tools:
+        description: Android SDK build-tools version
+        type: string
+        default: "36.0.0"
+      tasks:
+        description: Gradle tasks to run (space-separated)
+        type: string
+        default: testDebugUnitTest lintDebug assembleDebug
+      check-script:
+        description: Optional script (relative to repo root) to verify shared files before building
+        type: string
+        default: ""
+      kit-package:
+        description: Optional Kotlin package checked with bespex/kit android/sync.sh --check
+        type: string
+        default: ""
+      kit-ref:
+        description: Git ref of bespex/kit to check against when kit-package is set
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch be spex kit
+        if: inputs.kit-package != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bespex/kit
+          ref: ${{ inputs.kit-ref }}
+          path: .bespex-kit
+          sparse-checkout: android
+          persist-credentials: false
+
+      - name: Check kit copies
+        if: inputs.kit-package != ''
+        env:
+          DIR: ${{ inputs.directory }}
+          PKG: ${{ inputs.kit-package }}
+        run: |
+          trap 'rm -rf .bespex-kit' EXIT
+          .bespex-kit/android/sync.sh --check "$DIR/app/src/main/java" "$PKG"
+
+      - name: Shared files check
+        if: inputs.check-script != ''
+        env:
+          SCRIPT: ${{ inputs.check-script }}
+        run: bash "$SCRIPT"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # The runner comes with the Android SDK (ANDROID_HOME); add what the app needs.
+      - name: Android SDK platform and tools
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          BUILD_TOOLS: ${{ inputs.build-tools }}
+          FFI: ${{ inputs.ffi }}
+          NDK: ${{ inputs.ndk }}
+        run: |
+          sdkmanager="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin | sort -V | tail -1)/sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          pkgs=("platforms;android-$PLATFORM" "build-tools;$BUILD_TOOLS")
+          if [ -n "$FFI" ]; then pkgs+=("ndk;$NDK"); fi
+          "$sdkmanager" "${pkgs[@]}" > /dev/null
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: inputs.ffi != ''
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.ffi != ''
+        with:
+          workspaces: ${{ inputs.ffi }} -> target
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        if: inputs.ffi != ''
+        with:
+          tool: cargo-ndk
+
+      - name: Native core (fmt, clippy, test)
+        if: inputs.ffi != ''
+        working-directory: ${{ inputs.ffi }}
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+
+      - name: Test, lint and build debug APK
+        working-directory: ${{ inputs.directory }}
+        env:
+          TASKS: ${{ inputs.tasks }}
+        run: |
+          read -r -a task_list <<< "$TASKS"
+          ./gradlew "${task_list[@]}" --console=plain
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.name }}-debug-apk
+          path: ${{ inputs.directory }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7

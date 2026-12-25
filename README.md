@@ -1,12 +1,14 @@
 # be spex: shared workflows
 
 What every [be spex](https://github.com/bespex) repository shares on GitHub: the profile of the organisation
-([`profile/`](profile/README.md)) and the workflows that check and release the Tauri apps.
+([`profile/`](profile/README.md)) and the workflows that check and release the Tauri and Android apps.
 
 | Workflow | What it does |
 |---|---|
 | [`tauri-check.yml`](.github/workflows/tauri-check.yml) | On each push: interface (check, lint, tests, build), Rust (tests, Clippy), known holes in dependencies |
 | [`tauri-release.yml`](.github/workflows/tauri-release.yml) | On a tag: the check above, `.deb` and AppImage, on request a Windows installer, signatures for the updater, checksums, proof of origin, the GitHub release, and a nudge for the [APT repository](https://bespex.run/apt/) |
+| [`android-check.yml`](.github/workflows/android-check.yml) | On each push: optional `kit/android/sync.sh --check` and shared-file check, optional Rust FFI (fmt, Clippy, tests), Gradle tests, `lintDebug` and debug APK |
+| [`android-release.yml`](.github/workflows/android-release.yml) | On an `android-v*` tag: unsigned release build (optional `.aab`), signing and `apksigner verify` in `publish`, `.sha256`, proof of origin, and the GitHub release (`--latest=false`) |
 
 ## Use in an app
 
@@ -33,11 +35,41 @@ jobs:
     secrets: inherit
 ```
 
+```yaml
+# .github/workflows/android.yml
+on:
+  push: { branches: ["**"], paths: ["android/**", ".github/workflows/android.yml"] }
+  pull_request: { paths: ["android/**", ".github/workflows/android.yml"] }
+permissions: { contents: read }
+jobs:
+  android:
+    uses: bespex/.github/.github/workflows/android-check.yml@v1
+    with: { name: myapp, kit-package: run.bespex.myapp.kit }
+```
+
+```yaml
+# .github/workflows/android-release.yml
+on:
+  push: { tags: ["android-v*"] }
+  workflow_dispatch:
+jobs:
+  release:
+    permissions: { contents: write, id-token: write, attestations: write }
+    uses: bespex/.github/.github/workflows/android-release.yml@v1
+    with: { name: myapp, title: MyApp, kit-package: run.bespex.myapp.kit }
+    secrets:
+      KEYSTORE_B64: ${{ secrets.MYAPP_KEYSTORE_B64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.MYAPP_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.MYAPP_KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.MYAPP_KEY_PASSWORD }}
+```
+
 The inputs (folders, Windows, updater, tag prefix) are described at the top of each workflow. Files an app can bring:
 
 | File | For |
 |---|---|
-| `release-notes/<version>.md` | what is new, at the top of the release |
+| `release-notes/<version>.md` | what is new, at the top of the desktop release |
+| `release-notes/android-<version>.md` | what is new, required for an Android release |
 | `.github/install.md`, `.github/install-windows.md` | how to install; `{package}` and `{name}` are filled in |
 | `.github/package.sh` | changes to the `.deb` before it is packed again; gets the unpacked folder |
 
